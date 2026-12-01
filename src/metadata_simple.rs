@@ -96,7 +96,7 @@ pub fn extract_metadata(path: &Path) -> Result<ImageMetadata, AppError> {
 
     let (dimensions, exif_info) = match ext.as_str() {
         "hif" | "heic" => extract_heif_dimensions_and_exif(path, file_data_slice),
-        "arw" | "cr3" => (
+        "arw" | "cr3" | "raf" => (
             extract_raw_dimensions(file_data_slice),
             extract_raw_exif_data(path, file_data_slice),
         ),
@@ -203,6 +203,22 @@ fn extract_raw_dimensions(data_slice: Option<&[u8]>) -> (u32, u32) {
     let Some(data) = data_slice else {
         return (0, 0);
     };
+    if crate::raf::is_raf(data) {
+        let orientation = crate::raf::orientation(data).unwrap_or(1);
+        let dims = crate::raf::sensor_dimensions(data).or_else(|| {
+            let jpg = crate::raf::preview_jpeg(data)?;
+            image::ImageReader::with_format(Cursor::new(jpg), image::ImageFormat::Jpeg)
+                .into_dimensions()
+                .ok()
+        });
+        if let Some((mut w, mut h)) = dims {
+            if matches!(orientation, 5..=8) {
+                std::mem::swap(&mut w, &mut h);
+            }
+            return (w, h);
+        }
+        return (0, 0);
+    }
     let is_cr3 = crate::cr3::is_cr3(data);
     let jpg_data = is_cr3
         .then(|| crate::cr3::preview_jpeg(data))
@@ -283,6 +299,13 @@ fn extract_raw_exif_data(path: &Path, data_slice: Option<&[u8]>) -> Option<ExifI
         let exifs = crate::cr3::read_exif(data);
         if !exifs.is_empty() {
             return convert_kamadak_exif_to_exif_info(&exifs);
+        }
+    }
+
+    // Fujifilm RAF: full EXIF lives in the embedded JPEG preview referenced by the RAF header.
+    if crate::raf::is_raf(data) {
+        if let Some(exif) = crate::raf::read_exif(data) {
+            return convert_kamadak_exif_to_exif_info(std::slice::from_ref(&exif));
         }
     }
 
@@ -617,5 +640,46 @@ mod tests {
         assert_eq!(meta.image_info.dimensions, (0, 0));
         assert_eq!(meta.image_info.aspect_ratio, "—");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn extracts_raf_metadata_and_rotates_sensor_dimensions_for_portrait() {
+        let dir = std::env::temp_dir().join(format!("ivt-raf-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rgb = image::RgbImage::from_pixel(120, 80, image::Rgb([40, 80, 120]));
+        let jpg = crate::thumbnails::generate::encode_jpeg(&rgb).unwrap();
+        let jpg = crate::raf::test_helpers::with_exif(&jpg, b"FUJIFILM", 6);
+        let raf =
+            crate::raf::test_helpers::sample_raf(&jpg, Some((7872, 5196)), Some((7728, 5152)));
+        let path = dir.join("portrait.RAF");
+        std::fs::write(&path, raf).unwrap();
+
+        let meta = extract_metadata(&path).unwrap();
+        assert_eq!(meta.image_info.dimensions, (5152, 7728));
+        assert_eq!(meta.image_info.format, "RAF");
+        let exif = meta.exif_info.expect("RAF EXIF");
+        assert!(exif
+            .camera_make
+            .as_deref()
+            .is_some_and(|m| m.contains("FUJIFILM")));
+        assert_eq!(exif.orientation_code, Some(6));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let real = sample("example4.RAF");
+        if real.exists() {
+            let meta = extract_metadata(&real).unwrap();
+            assert_eq!(meta.image_info.dimensions, (7728, 5152));
+            let exif = meta.exif_info.expect("example4.RAF EXIF");
+            assert!(exif
+                .camera_make
+                .as_deref()
+                .is_some_and(|m| m.contains("FUJIFILM")));
+            assert!(exif
+                .camera_model
+                .as_deref()
+                .is_some_and(|m| m.contains("X-T50")));
+            assert_eq!(exif.iso, Some(12800));
+            assert_eq!(exif.orientation_code, Some(1));
+        }
     }
 }

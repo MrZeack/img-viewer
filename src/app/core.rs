@@ -97,7 +97,7 @@ impl ImageViewerApp {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_lowercase();
-                let d = if matches!(ext.as_str(), "arw" | "cr3") {
+                let d = if matches!(ext.as_str(), "arw" | "cr3" | "raf") {
                     self.max_cached_dimension.max(4096)
                 } else {
                     self.max_cached_dimension
@@ -351,5 +351,22 @@ mod tests {
         app.load_current_image(&eframe::egui::Context::default());
         assert!(!app.loading_requests.contains_key(&a));
         assert!(app.loading_requests.contains_key(&b));
+    }
+
+    #[test]
+    fn desired_target_dim_uses_high_cap_for_raw_including_raf() {
+        let app = super::super::state::test_app(vec![], 0);
+        assert_eq!(
+            app.desired_target_dim(std::path::Path::new("shot.RAF")),
+            Some(4096)
+        );
+        assert_eq!(
+            app.desired_target_dim(std::path::Path::new("shot.arw")),
+            Some(4096)
+        );
+        assert_eq!(
+            app.desired_target_dim(std::path::Path::new("shot.jpg")),
+            Some(app.max_cached_dimension)
+        );
     }
 }

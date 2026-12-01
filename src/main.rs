@@ -13,6 +13,7 @@ mod focus;
 mod image_loader;
 mod metadata_loader;
 mod metadata_simple;
+mod raf;
 mod scoring;
 mod thumbnails;
 

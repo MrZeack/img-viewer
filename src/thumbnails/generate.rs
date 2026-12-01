@@ -1,7 +1,7 @@
 //! Generación rápida de miniaturas por formato.
 //!
 //! - JPEG: escalado DCT (`jpeg-decoder`) decodifica directo a 1/2, 1/4 u 1/8.
-//! - RAW (ARW/CR3): vista previa JPEG embebida vía mmap; solo se tocan sus páginas.
+//! - RAW (ARW/CR3/RAF): vista previa JPEG embebida vía mmap; solo se tocan sus páginas.
 //! - HEIF: miniatura embebida de libheif cuando alcanza el tamaño pedido.
 //! - Resto: decodificación completa con `image`.
 //!
@@ -76,7 +76,7 @@ fn decode_source(path: &Path, decode_max: u32) -> Result<(RgbImage, Option<u32>)
                 container_orientation(&data),
             )
         }
-        "arw" | "cr3" => {
+        "arw" | "cr3" | "raf" => {
             let map = map_file(path)?;
             let (preview, orientation) =
                 raw_preview(&map).ok_or("RAW sin vista previa embebida")?;
@@ -104,11 +104,16 @@ fn shrink_to(img: RgbImage, max: u32) -> RgbImage {
 }
 
 /// Vista previa JPEG embebida y orientación EXIF de un RAW.
-/// CR3 se lee del contenedor ISO-BMFF; el resto (TIFF/ARW) con quickraw o escaneo acotado.
+/// CR3 y RAF se leen directo de sus contenedores; el resto (TIFF/ARW) con quickraw o escaneo acotado.
 fn raw_preview(data: &[u8]) -> Option<(Cow<'_, [u8]>, Option<u32>)> {
     if crate::cr3::is_cr3(data) {
         if let Some(jpg) = crate::cr3::preview_jpeg(data) {
             return Some((Cow::Borrowed(jpg), crate::cr3::orientation(data)));
+        }
+    }
+    if crate::raf::is_raf(data) {
+        if let Some(jpg) = crate::raf::preview_jpeg(data) {
+            return Some((Cow::Borrowed(jpg), crate::raf::orientation(data)));
         }
     }
     let preview = crate::image_loader::safe_export_thumbnail(data)
@@ -518,6 +523,7 @@ mod tests {
             "empty.jpg",
             "empty.arw",
             "empty.cr3",
+            "empty.raf",
             "empty.hif",
             "empty.png",
         ] {
@@ -526,6 +532,38 @@ mod tests {
         }
         assert!(generate(&dir.join("missing.jpg"), 320).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raf_uses_container_preview_and_orientation() {
+        let dir = std::env::temp_dir().join(format!("ivt-raf-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpg = encode_jpeg(&gradient(1200, 800)).unwrap();
+        let jpg = crate::raf::test_helpers::with_exif(&jpg, b"FUJIFILM", 6);
+        let raf = crate::raf::test_helpers::sample_raf(&jpg, None, None);
+        let path = dir.join("portrait.RAF");
+        std::fs::write(&path, &raf).unwrap();
+
+        let generated = generate(&path, 320).unwrap();
+        // Orientation 6 rotates landscape 1200x800 to portrait 213x320.
+        assert_eq!(generated.thumb.dimensions(), (213, 320));
+        assert_eq!(
+            generated
+                .analysis
+                .dimensions()
+                .0
+                .max(generated.analysis.dimensions().1),
+            ANALYSIS_MAX
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let real = sample("example4.RAF");
+        if real.exists() {
+            let generated = generate(&real, 320).unwrap();
+            assert_eq!(long_edge(&generated.thumb), 320);
+            let (w, h) = generated.analysis.dimensions();
+            assert_eq!(w.max(h), ANALYSIS_MAX);
+        }
     }
 
     /// `IMG_BENCH_DIR=<carpeta> cargo test --release bench_generate -- --ignored --nocapture`

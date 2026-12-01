@@ -239,6 +239,8 @@ fn load_image_sync(request: LoadRequest) -> Result<LoadedImage, AppError> {
 
     if ext == "arw" {
         return load_arw(&request.path, request.target_size, request.high_quality);
+    } else if ext == "raf" {
+        return load_raf(&request.path, request.target_size, request.high_quality);
     }
 
     let data = std::fs::read(&request.path).map_err(|e| {
@@ -385,12 +387,43 @@ fn decode_and_fit(
     })
 }
 
+/// RAF: lee solo la cabecera y el bloque JPEG embebido sin cargar los datos CFA del sensor.
+fn load_raf(
+    path: &Path,
+    target_size: Option<(u32, u32)>,
+    high_quality: bool,
+) -> Result<LoadedImage, AppError> {
+    if let Some(jpg) = read_raf_preview_bytes(path) {
+        return decode_and_fit(&jpg, target_size, high_quality);
+    }
+    let data = std::fs::read(path).map_err(|e| {
+        AppError::FileSystemError(format!("Failed to read RAF file {}: {}", path.display(), e))
+    })?;
+    load_raw_preview(&data, target_size, high_quality)
+}
+
+fn read_raf_preview_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len() as usize;
+    let mut header = [0u8; 92];
+    file.read_exact(&mut header).ok()?;
+    let (offset, len) = crate::raf::preview_jpeg_range(&header)?;
+    if offset.checked_add(len)? > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset as u64)).ok()?;
+    let mut jpg = vec![0u8; len];
+    file.read_exact(&mut jpg).ok()?;
+    jpg.starts_with(&[0xFF, 0xD8]).then_some(jpg)
+}
+
 fn load_raw_preview(
     data: &[u8],
     target_size: Option<(u32, u32)>,
     high_quality: bool,
 ) -> Result<LoadedImage, AppError> {
-    let jpg_data = match crate::cr3::preview_jpeg(data) {
+    let jpg_data = match crate::cr3::preview_jpeg(data).or_else(|| crate::raf::preview_jpeg(data)) {
         Some(jpg) => Cow::Borrowed(jpg),
         None => match safe_export_thumbnail(data) {
             Some((data, _orientation)) => Cow::Owned(data),
@@ -547,6 +580,7 @@ pub fn scan_image_files(
                     | "heic"
                     | "arw"
                     | "cr3"
+                    | "raf"
             )
         });
         if supported {
@@ -676,7 +710,7 @@ mod tests {
     fn test_supported_extensions() {
         let dir = unique_temp_dir();
         let extensions = vec![
-            "jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "hif", "heic", "arw", "cr3",
+            "jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "hif", "heic", "arw", "cr3", "raf",
         ];
 
         for ext in &extensions {
@@ -924,6 +958,34 @@ mod raw_tests {
     fn arw_respects_target_size() {
         let img = load(sample("example3.ARW"), Some((1000, 1000)));
         assert!(img.size[0].max(img.size[1]) <= 1000);
+    }
+
+    #[test]
+    fn raf_loads_preview_and_respects_target_size() {
+        let dir = std::env::temp_dir().join(format!("ivt-raf-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rgb = image::RgbImage::from_fn(1600, 1200, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 80])
+        });
+        let jpg = crate::thumbnails::generate::encode_jpeg(&rgb).unwrap();
+        let raf_bytes = crate::raf::test_helpers::sample_raf(&jpg, Some((6000, 4000)), None);
+        let path = dir.join("shot.RAF");
+        std::fs::write(&path, raf_bytes).unwrap();
+
+        let full = load(path.clone(), None);
+        assert_eq!(full.size, [1600, 1200]);
+
+        let fitted = load(path, Some((500, 500)));
+        assert!(fitted.size[0].max(fitted.size[1]) <= 500);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let real = sample("example4.RAF");
+        if real.exists() {
+            let full = load(real.clone(), None);
+            assert_eq!(full.size, [4416, 2944]);
+            let fitted = load(real, Some((1000, 1000)));
+            assert!(fitted.size[0].max(fitted.size[1]) <= 1000);
+        }
     }
 
     /// ARW de un modelo soportado (p. ej. ILCE-6000, cuyo JPEG embebido es de 1616 px):
