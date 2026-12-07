@@ -134,6 +134,10 @@ impl ImageViewerApp {
             if entry.satisfies(target_dim) {
                 needs_load = false;
             }
+        } else if reset_view {
+            // Never keep the previous (or just-moved) image frozen on screen while the next one loads.
+            self.current_image = None;
+            self.focus_peaking_cache = None;
         }
 
         if needs_load {

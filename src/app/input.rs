@@ -141,19 +141,34 @@ impl ImageViewerApp {
     }
 
     /// L/W/D/U; devuelve `true` si consumió la tecla.
+    /// Ignora eventos de repetición (`repeat: true`) para que mantener la tecla no mueva varias fotos,
+    /// y en vista individual evita clasificar a ciegas mientras la foto actual aún no se ha pintado.
     fn handle_move_keys(&mut self, ctx: &Context) -> bool {
-        if ctx.input(|i| i.key_pressed(Key::L)) {
-            self.move_current_to(ctx, "best");
-        } else if ctx.input(|i| i.key_pressed(Key::W)) {
-            self.move_current_to(ctx, "worse");
-        } else if ctx.input(|i| i.key_pressed(Key::D)) {
-            self.move_current_to(ctx, "deleted");
-        } else if ctx.input(|i| i.key_pressed(Key::U)) {
-            self.undo_last_move(ctx);
+        let target_dir = if key_pressed_no_repeat(ctx, Key::L) {
+            Some("best")
+        } else if key_pressed_no_repeat(ctx, Key::W) {
+            Some("worse")
+        } else if key_pressed_no_repeat(ctx, Key::D) {
+            Some("deleted")
         } else {
-            return false;
+            None
+        };
+
+        if let Some(subdir) = target_dir {
+            let waiting_for_image = !self.show_grid
+                && self.current_image.is_none()
+                && self.current_load_error.is_none();
+            if !waiting_for_image {
+                self.move_current_to(ctx, subdir);
+            }
+            return true;
         }
-        true
+
+        if key_pressed_no_repeat(ctx, Key::U) {
+            self.undo_last_move(ctx);
+            return true;
+        }
+        false
     }
 
     /// Tags: 1-9 asigna, 0 quita, T edita nombres, M mueve las etiquetadas.
@@ -231,6 +246,7 @@ impl ImageViewerApp {
         }
 
         self.set_status_message(&format!("Movida a {subdir}/"), 3.0);
+        self.quality_multiplier = 1;
 
         if self.show_grid {
             self.grid.scroll_to_selected = true;
@@ -285,6 +301,22 @@ impl ImageViewerApp {
             None => self.set_status_message("No hay movimientos para deshacer", 3.0),
         }
     }
+}
+
+fn key_pressed_no_repeat(ctx: &Context, target: Key) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                eframe::egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } if *key == target
+            )
+        })
+    })
 }
 
 pub(crate) fn move_with_fallback(src: &Path, dest: &Path) -> Result<(), io::Error> {
@@ -474,6 +506,142 @@ mod tests {
         app.move_current_to(&ctx, "worse");
         assert_eq!(app.image_files.len(), 2);
         assert_eq!(app.current_index, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn send_key_on(
+        ctx: &eframe::egui::Context,
+        app: &mut super::super::state::ImageViewerApp,
+        key: eframe::egui::Key,
+        pressed: bool,
+    ) {
+        let input = eframe::egui::RawInput {
+            events: vec![eframe::egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_input(ctx));
+    }
+
+    #[test]
+    fn move_current_to_advances_to_immediate_next_image_clears_stale_texture_and_resets_quality() {
+        let dir = temp_cull_dir("next-exact");
+        let files: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(n);
+                std::fs::write(&p, n).unwrap();
+                p
+            })
+            .collect();
+
+        let ctx = eframe::egui::Context::default();
+        let mut app = super::super::state::test_app(files.clone(), 1); // viewing b.jpg
+        app.current_dir = dir.clone();
+        app.quality_multiplier = 3;
+        let stale_tex = ctx.load_texture(
+            "b.jpg",
+            eframe::egui::ColorImage::new([4, 4], eframe::egui::Color32::RED),
+            Default::default(),
+        );
+        app.current_image = Some(stale_tex);
+
+        app.move_current_to(&ctx, "best");
+
+        assert_eq!(app.current_index, 1);
+        assert_eq!(
+            app.current_path(),
+            Some(&files[2]),
+            "must advance to c.jpg, not skip"
+        );
+        assert_eq!(app.quality_multiplier, 1, "quality must reset on move");
+        assert!(
+            app.current_image.is_none(),
+            "stale texture of moved b.jpg must not stay on screen while c.jpg loads"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn move_keys_ignore_key_repeat() {
+        let dir = temp_cull_dir("no-repeat");
+        let files: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.jpg"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(n);
+                std::fs::write(&p, n).unwrap();
+                p
+            })
+            .collect();
+
+        let ctx = eframe::egui::Context::default();
+        let mut app = super::super::state::test_app(files.clone(), 0);
+        app.current_dir = dir.clone();
+        // Pre-populate cache so b.jpg renders immediately after a.jpg is moved.
+        for f in &files {
+            app.image_cache.put_if_better(
+                f.to_string_lossy().to_string(),
+                std::sync::Arc::new(eframe::egui::ColorImage::new(
+                    [4, 4],
+                    eframe::egui::Color32::WHITE,
+                )),
+                Some(2048),
+            );
+        }
+        app.current_image = Some(ctx.load_texture(
+            "a.jpg",
+            eframe::egui::ColorImage::new([4, 4], eframe::egui::Color32::WHITE),
+            Default::default(),
+        ));
+
+        // Frame 1: initial press moves a.jpg -> now viewing b.jpg.
+        send_key_on(&ctx, &mut app, eframe::egui::Key::L, true);
+        assert_eq!(app.image_files.len(), 2);
+        assert_eq!(app.current_path(), Some(&files[1]));
+
+        // Frame 2: held key produces OS repeat (pressed: true while already down) -> MUST NOT move b.jpg.
+        send_key_on(&ctx, &mut app, eframe::egui::Key::L, true);
+        assert_eq!(app.image_files.len(), 2, "key repeat must not skip b.jpg");
+        assert_eq!(app.current_path(), Some(&files[1]));
+
+        // Frame 3 & 4: release L, then press again -> moves b.jpg -> now viewing c.jpg.
+        send_key_on(&ctx, &mut app, eframe::egui::Key::L, false);
+        send_key_on(&ctx, &mut app, eframe::egui::Key::L, true);
+        assert_eq!(app.image_files.len(), 1);
+        assert_eq!(app.current_path(), Some(&files[2]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn move_keys_ignore_blind_move_while_next_image_is_still_loading() {
+        let dir = temp_cull_dir("no-blind-move");
+        let files: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.jpg"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(n);
+                std::fs::write(&p, n).unwrap();
+                p
+            })
+            .collect();
+
+        let ctx = eframe::egui::Context::default();
+        let mut app = super::super::state::test_app(files.clone(), 0);
+        app.current_dir = dir.clone();
+        // Single view, image not yet displayed (current_image = None, no load error).
+        app.current_image = None;
+        app.current_load_error = None;
+
+        send_key_on(&ctx, &mut app, eframe::egui::Key::L, true);
+        assert_eq!(
+            app.image_files.len(),
+            3,
+            "must not move an image before it has been shown on screen"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
