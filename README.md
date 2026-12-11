@@ -87,7 +87,7 @@ Every photo gets a 1-10 score in the background (status bar, sidebar breakdown, 
 - **Sharpness:** Laplacian variance of the sharpest blocks of an 800 px version, so a blurred background does not penalize an in-focus subject.
 - **Exposure:** share of clipped highlights, crushed shadows and mean brightness.
 
-The score is a weighted average: 70% aesthetic (NIMA mean stretched to 1-10), 15% sharpness, 15% exposure by default, configurable under `[scoring]` in `config.toml` (weights are normalized and aesthetic never drops below 50%). Components are cached with the thumbnails; the final score is recomputed from them when read, so changing weights does not regenerate anything.
+The score is a weighted average: 70% aesthetic (NIMA mean stretched to 1-10), 15% sharpness, 15% exposure by default, configurable under `[scoring]` in `config.toml` (weights are normalized and aesthetic never drops below 50%; see [CONFIGURATION](docs/CONFIGURATION.md)). Components are cached with the thumbnails; the final score is recomputed from them when read, so changing weights does not regenerate anything.
 
 ### CLI Options
 ```bash
@@ -126,13 +126,9 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-## 🛠️ Architecture
-- **`app/`**: Core state, UI, grid view, histogram, tags, sorting, and background folder scanning.
-- **`image_loader.rs`**: Prioritized async image loading with DCT JPEG scaling and RAW/HEIF decoding.
-- **`metadata_simple.rs` & `metadata_loader.rs`**: Single-pass EXIF/container metadata extraction.
-- **`thumbnails/` & `scoring/`**: Background thumbnail index and NIMA + technical quality rating.
-- **`composition.rs` & `focus.rs`**: Composition guides and parallel LoG focus peaking.
-- **`cache.rs`**: Generic timestamped LRU cache with configurable memory budget (`cache.image_max_mb`).
+## 📚 Documentation
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): modules, loading pipeline per format, decisions and risks.
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md): `config.toml` location, keys, defaults, limits and migration.
 
 ## 🤝 Contributing
 1. Fork the repository.
